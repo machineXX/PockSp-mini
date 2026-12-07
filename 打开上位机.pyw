@@ -14,8 +14,26 @@ from serial.tools import list_ports
 from user_viewer_theme import ACCENT, BG, FONT, LINE, MUTED, NUMBERS, PANEL, TRACK, Surface, style_viewer, wavelength_color
 
 
+VIEWER_VERSION = "2.10.31"
 MODES = {"spec": "光谱仪", "lux": "测光表", "flkr": "频率计"}
-MODE_DATA = {"spec": "spectrum", "lux": "meter", "flkr": "flicker"}
+EXTRA_MODES = {"plant": "植物光", "uv": "紫外与红外", "cie": "CIE 色度",
+               "cri": "显色指数", "pro": "专业信息"}
+PROFESSIONAL_PAGES = {"color_rendering": "cri", "professional": "pro"}
+MODE_DATA = {"spec": "spectrum", "lux": "meter", "flkr": "flicker",
+             **dict.fromkeys(EXTRA_MODES, "professional")}
+EXTRA_READINGS = {
+    "plant": (("PPFD · 400–700 nm", "ppfd", "µmol/(m²·s)"),
+              ("照度", "lux", "lx"), ("红光 / 远红光 · 660 / 730 nm", "R_FR", "")),
+    "uv": (("日光紫外估算", "solar_uv_W_m2", "W/m²"), ("日光 UV 指数估算", "solar_uvi_est", ""),
+           ("日光红外估算", "solar_ir_est_W_m2", "W/m²"), ("近红外 · 855 nm", "nir_cps_1x", "cps")),
+    "cie": (("CIE 1931 x", "x", ""), ("CIE 1931 y", "y", ""),
+            ("CIE 1976 u′", "up", ""), ("CIE 1976 v′", "vp", ""),
+            ("色温", "cct_K", "K"), ("Duv", "Duv", "")),
+    "cri": (("平均显色指数 Ra", "Ra", ""),),
+    "pro": (("色温", "cct_K", "K"), ("照度", "lux", "lx"), ("显色指数 Ra", "Ra", ""),
+            ("Duv", "Duv", ""), ("EV100", "EV100", ""), ("光谱峰值", "peak_nm", "nm"),
+            ("光谱重心", "centroid_nm", "nm"), ("蓝光占比", "blue_pct", "%")),
+}
 EXPOSURE_FIELDS = ("光圈", "ISO", "快门")
 ISO_VALUES = ("25", "50", "100", "200", "400", "800", "1600", "3200", "6400", "12800", "25600")
 SPANS = (50, 200, 1000)
@@ -38,6 +56,26 @@ def span_name(span):
     return "1 s" if span == 1000 else f"{span} ms"
 
 
+def serial_tail(identifier):
+    return identifier.replace(":", "")[-4:].upper() if isinstance(identifier, str) else ""
+
+
+def spectrum_range(data):
+    start, end = data.get("start_nm"), data.get("end_nm")
+    if type(start) is int and type(end) is int and 0 < start < end:
+        return start, end
+    return 380, 780
+
+
+def measurement_modes(info):
+    commands = info.get("commands")
+    if isinstance(commands, list):
+        for command in commands:
+            if isinstance(command, str) and command.startswith("mode "):
+                return set(command[5:].split("/")) & MODE_DATA.keys()
+    return set(MODES)
+
+
 @dataclass(frozen=True)
 class Request:
     command: str
@@ -55,7 +93,8 @@ class InstrumentPlot(tk.Canvas):
         content = (mode, data.get("plot_width"), data.get("plot_height"),
                    data.get("curve_y") if mode == "spec" else data.get("points"),
                    data.get("span_ms"), data.get("plot_style"),
-                   data.get("axis_top"), data.get("axis_mid"))
+                   data.get("axis_top"), data.get("axis_mid"),
+                   spectrum_range(data) if mode == "spec" else None)
         if content != self.content:
             self.content = content
             self.draw()
@@ -64,7 +103,7 @@ class InstrumentPlot(tk.Canvas):
         self.delete("all")
         if not self.content:
             return
-        mode, width, height, trace, span, style, top, middle = self.content
+        mode, width, height, trace, span, style, top, middle, wavelengths = self.content
         if width is None or height is None or width < 2 or height < 2:
             return
         left, upper = 54, 14
@@ -82,11 +121,18 @@ class InstrumentPlot(tk.Canvas):
             y = upper + (bottom - upper) * i / 2
             self.create_line(left, y, right, y, fill=LINE)
             self.create_text(left - 10, y, text=tick, fill=MUTED, anchor="e", font=(FONT, 9))
-        for i in range(5):
-            x = left + (right - left) * i / 4
-            tick = str(380 + i * 100) if mode == "spec" else f"{span * i / 4:g}"
+        if wavelengths:
+            start, end = wavelengths
+            # Keep the familiar 100 nm marks and label the firmware's endpoints.
+            ticks = [start, *(nm for nm in range(400, end, 100)
+                              if start + 40 <= nm <= end - 40), end]
+        else:
+            start, end = 0, span
+            ticks = [span * i / 4 for i in range(5)]
+        for tick in ticks:
+            x = left + (right - left) * (tick - start) / (end - start)
             self.create_line(x, upper, x, bottom, fill="#eeeef2")
-            self.create_text(x, bottom + 13, text=tick, fill=MUTED, font=(FONT, 9))
+            self.create_text(x, bottom + 13, text=f"{tick:g}", fill=MUTED, font=(FONT, 9))
         self.create_text(right, bottom + 33, text="nm" if mode == "spec" else "ms",
                          fill=MUTED, anchor="e", font=(FONT, 9))
         if mode == "spec":
@@ -94,7 +140,7 @@ class InstrumentPlot(tk.Canvas):
                 x0 = left + (right - left) * i / 40
                 x1 = left + (right - left) * (i + 1) / 40
                 self.create_rectangle(x0, bottom + 25, x1, bottom + 28,
-                                      fill=wavelength_color(380 + i * 10), outline="")
+                                      fill=wavelength_color(start + (end - start) * i / 40), outline="")
         if not trace:
             self.create_text((left + right) / 2, (upper + bottom) / 2,
                              text="等待有效光谱" if mode == "spec" else "等待波形", fill=MUTED)
@@ -130,12 +176,13 @@ class UserViewer:
         self.waiting_for_display = False
         self.state = None
         self.firmware = None
+        self.modes = set()
         self.last_meter_iso = None
         self.buffer = bytearray()
         self.next_retry = self.next_poll = 0.0
         self.connection = tk.StringVar(value="等待 USB")
         self.notice = tk.StringVar()
-        self.port = tk.StringVar(value=port or AUTO_PORT)
+        self.port = tk.StringVar(value=port.upper() if port else AUTO_PORT)
 
         self.build_ui()
         self.render()
@@ -144,7 +191,7 @@ class UserViewer:
         self.timer = self.root.after(40, self.tick)
 
     def build_ui(self):
-        self.root.title("PockSp · 用户上位机")
+        self.root.title(f"PockSp · 用户上位机 {VIEWER_VERSION}")
         self.root.geometry(f"{min(1120, self.root.winfo_screenwidth() - 40)}x"
                            f"{min(755, self.root.winfo_screenheight() - 100)}")
         self.root.minsize(840, 570)
@@ -154,10 +201,10 @@ class UserViewer:
         header = ttk.Frame(self.root, padding=(28, 16, 28, 8))
         header.pack(fill="x")
         ttk.Label(header, text="PockSp", font=(NUMBERS, 26)).pack(side="left")
-        ttk.Label(header, text="用户上位机", style="Muted.TLabel").pack(side="left", padx=(12, 0), pady=(8, 0))
+        ttk.Label(header, text=f"用户上位机 {VIEWER_VERSION}", style="Muted.TLabel").pack(side="left", padx=(12, 0), pady=(8, 0))
         self.connect_button = ttk.Button(header, command=self.toggle_connection)
         self.connect_button.pack(side="right")
-        self.port_box = ttk.Combobox(header, textvariable=self.port, width=13, state="readonly",
+        self.port_box = ttk.Combobox(header, textvariable=self.port, width=15, state="readonly",
                                     postcommand=self.refresh_ports)
         self.port_box.pack(side="right", padx=(0, 8))
         ttk.Button(header, text="作者信息", command=self.show_author).pack(side="right", padx=(0, 8))
@@ -175,6 +222,9 @@ class UserViewer:
                                 command=lambda value=mode: self.issue("mode " + value, "切换仪器"))
             button.grid(row=0, column=i, sticky="nsew")
             self.mode_buttons[mode] = button
+        self.extra_button = ttk.Menubutton(nav, text="扩展测量")
+        self.extra_menu = tk.Menu(self.extra_button, tearoff=False)
+        self.extra_button.configure(menu=self.extra_menu)
         self.connection_label = ttk.Label(nav, textvariable=self.connection, style="Status.TLabel")
         self.connection_label.pack(side="right")
         self.connection_dot = ttk.Label(nav, text="●", style="Muted.TLabel")
@@ -220,7 +270,7 @@ class UserViewer:
         self.cards = Surface(self.root, height=97, inset=13)
         self.metric_cells = []
         self.metrics = []
-        for i in range(4):
+        for i in range(5):
             card = ttk.Frame(self.cards.inner, style="Surface.TFrame", padding=(11, 1))
             title = ttk.Label(card, style="SurfaceMuted.TLabel")
             value = ttk.Label(card, style="Metric.TLabel")
@@ -245,6 +295,21 @@ class UserViewer:
         self.wait_card = Surface(body, height=220)
         self.wait = ttk.Label(self.wait_card.inner, anchor="center", style="SurfaceMuted.TLabel")
         self.wait.pack(fill="both", expand=True)
+
+        self.professional = Surface(body, height=270, inset=17)
+        self.professional_title = ttk.Label(self.professional.inner, style="Section.TLabel")
+        self.professional_title.grid(row=0, column=0, columnspan=4, sticky="w", padx=10, pady=(0, 9))
+        for i in range(4):
+            self.professional.inner.columnconfigure(i, weight=1, uniform="reading")
+        self.professional_cells = []
+        for i in range(1 + 14):
+            frame = ttk.Frame(self.professional.inner, style="Surface.TFrame", padding=(10, 3))
+            label = ttk.Label(frame, style="SurfaceMuted.TLabel")
+            value = ttk.Label(frame, style="ExposureValue.TLabel")
+            label.pack(anchor="w")
+            value.pack(anchor="w", pady=(3, 0))
+            frame.grid(row=1 + i // 4, column=i % 4, sticky="ew")
+            self.professional_cells.append((frame, label, value))
 
         self.meter = ttk.Frame(body)
         self.meter.columnconfigure(0, weight=6, uniform="exposure")
@@ -309,7 +374,11 @@ class UserViewer:
         close_button.focus_set()
 
     def refresh_ports(self):
-        self.port_box.configure(values=(AUTO_PORT, *(p.device for p in list_ports.comports())))
+        labels = [AUTO_PORT]
+        for port in sorted(list_ports.comports()):
+            tail = serial_tail(port.serial_number) if (port.vid, port.pid) == (0x303A, 0x1001) else ""
+            labels.append(f"{port.device} · {tail}" if tail else port.device)
+        self.port_box.configure(values=labels)
 
     def toggle_connection(self):
         if self.wanted:
@@ -325,7 +394,7 @@ class UserViewer:
     def connect(self, now):
         self.next_retry = now + 1.5
         ports = list_ports.comports()
-        selected = self.port.get()
+        selected = self.port.get().partition(" · ")[0]
         if selected == AUTO_PORT:
             candidates = [p.device for p in ports if (p.vid, p.pid) == (0x303A, 0x1001)]
             if len(candidates) != 1:
@@ -353,6 +422,7 @@ class UserViewer:
         if self.ser is not None:
             self.ser.close()
         self.ser = self.pending = self.state = self.firmware = self.action = None
+        self.modes.clear()
         self.last_meter_iso = None
         self.waiting_for_display = False
         self.buffer.clear()
@@ -397,12 +467,25 @@ class UserViewer:
                 return
             self.firmware = packet["firmware"]
             version = self.firmware.removeprefix("sensor-f-tcs3448-").removesuffix("-user-product")
-            self.connection.set(f"{self.ser.port} · 用户固件 {version}")
+            self.modes = measurement_modes(packet)
+            tail = serial_tail(packet.get("mac"))
+            identity = f"{self.ser.port} · {tail}" if tail else self.ser.port
+            self.connection.set(f"{identity} · 用户固件 {version}")
+            self.extra_menu.delete(0, "end")
+            for mode, label in EXTRA_MODES.items():
+                if mode in self.modes:
+                    self.extra_menu.add_command(
+                        label=label, command=lambda value=mode: self.issue("mode " + value, "切换仪器")
+                    )
+            self.render()
             self.notice.set("")
             self.next_poll = 0
         elif pending.command == "status":
             if kind != "error" and self.valid_display(packet):
-                if packet["page"] == "settings":
+                page = packet["page"]
+                if page in PROFESSIONAL_PAGES:
+                    packet["mode"] = PROFESSIONAL_PAGES[page]
+                if page == "settings":
                     settings = packet["settings"]
                     packet["settings"] = {key: settings.get(key, "") for key in ("ssid", "url")}
                 if self.action and self.action[2] != self.control_context(packet):
@@ -431,10 +514,16 @@ class UserViewer:
     @staticmethod
     def valid_display(packet):
         mode, page = packet.get("mode"), packet.get("page")
-        return (packet.get("protocol") == 1 and isinstance(mode, str) and mode in MODES and
-                "boot_id" in packet and isinstance(packet.get("records"), int) and
-                page in ("measure", "adjust", "spectrum_large", "settings") and
-                isinstance(packet.get("settings" if page == "settings" else MODE_DATA[mode]), dict))
+        if (packet.get("protocol") != 1 or not isinstance(mode, str) or mode not in MODE_DATA
+                or "boot_id" not in packet or not isinstance(packet.get("records"), int)):
+            return False
+        if page == "charging":
+            return True
+        if page == "settings":
+            return isinstance(packet.get("settings"), dict)
+        if page in PROFESSIONAL_PAGES:
+            return isinstance(packet.get("professional"), dict)
+        return page in ("measure", "adjust", "spectrum_large") and isinstance(packet.get(MODE_DATA[mode]), dict)
 
     @staticmethod
     def control_context(state):
@@ -497,7 +586,7 @@ class UserViewer:
         self.connect_button.configure(text="断开 USB" if self.ser else "停止等待" if self.wanted else "连接 USB")
         self.port_box.configure(state="disabled" if self.ser else "readonly")
         self.connection_dot.configure(style="Online.TLabel" if self.state else "Muted.TLabel")
-        visible_actions = "settings" if page == "settings" else mode
+        visible_actions = "settings" if page == "settings" else None if page == "charging" else mode
         for key, frame in self.actions.items():
             if key == visible_actions:
                 if not frame.winfo_manager():
@@ -507,7 +596,7 @@ class UserViewer:
         self.hold_button.configure(text="恢复实时" if state and state.get("held") else "定格")
         self.layout_button.configure(text="普通视图" if page == "spectrum_large" else "光谱大图")
         self.record_label.configure(text=f"板内记录 {state['records']} / 64" if mode == "spec" else "")
-        if mode != "lux" or editing:
+        if mode != "lux" or page != "measure":
             self.iso_frame.pack_forget()
         elif not self.iso_frame.winfo_manager():
             self.iso_frame.pack(side="left")
@@ -526,10 +615,18 @@ class UserViewer:
         else:
             self.next_button.pack_forget()
 
-        if page == "settings":
+        if page == "charging":
+            self.show_body(self.wait_card)
+            self.wait.configure(text="仪器正在充电 · 短按仪器按键恢复测量")
+            readings = ()
+        elif page == "settings":
             self.show_body(self.wait_card)
             settings = state["settings"]
             self.wait.configure(text=f"仪器设置 · {settings.get('ssid', '')}    {settings.get('url', '')}")
+            readings = ()
+        elif mode in EXTRA_MODES:
+            self.show_body(self.professional)
+            self.render_professional(mode, data)
             readings = ()
         elif mode == "spec":
             self.show_body(self.plot_card)
@@ -578,11 +675,28 @@ class UserViewer:
         self.update_controls()
 
     def show_body(self, widget):
-        for other in (self.plot_card, self.meter, self.wait_card):
+        for other in (self.plot_card, self.meter, self.professional, self.wait_card):
             if other != widget:
                 other.pack_forget()
         if not widget.winfo_manager():
             widget.pack(fill="both", expand=True)
+
+    def render_professional(self, mode, data):
+        self.professional_title.configure(text=EXTRA_MODES[mode])
+        readings = [(label, display_value(data.get(key), unit))
+                    for label, key, unit in EXTRA_READINGS[mode]]
+        if mode == "cri":
+            scores = data.get("Ri", ())
+            readings.extend((f"R{i}", display_value(scores[i - 1] if i <= len(scores) else None))
+                            for i in range(1, 15))
+        for i, (frame, label, value) in enumerate(self.professional_cells):
+            if i < len(readings):
+                name, text = readings[i]
+                label.configure(text=name)
+                value.configure(text=text)
+                frame.grid()
+            else:
+                frame.grid_remove()
 
     def render_meter(self, data, editing):
         fixed, selected = data["fixed"], data["selected"]
@@ -602,10 +716,12 @@ class UserViewer:
         else:
             note = ""
         self.meter_note.configure(text=note)
-        return (("照度", display_value(data.get("illumination"), "lx")),
-                ("色温", display_value(data.get("temperature"), "K")),
-                ("固定 " + EXPOSURE_FIELDS[fixed], display_value(camera[fixed])),
-                ("曝光偏差", display_value(data.get("exposure"))))
+        readings = (("照度", display_value(data.get("illumination"), "lx")),
+                    ("色温", display_value(data.get("temperature"), "K")))
+        if "duv" in data:
+            readings += (("Duv", display_value(data["duv"])),)
+        return readings + (("固定 " + EXPOSURE_FIELDS[fixed], display_value(camera[fixed])),
+                           ("曝光偏差", display_value(data.get("exposure"))))
 
     def update_device_status(self, state, data):
         if not state:
@@ -616,7 +732,7 @@ class UserViewer:
                 "stopping": "热点关闭中", "error": "热点错误"}.get(state.get("wifi"), "")
         if state.get("wifi_connected"):
             wifi = "热点已连接"
-        status = data.get("status", "")
+        status = "" if state["page"] == "charging" else data.get("status", data.get("state", ""))
         reference = {"REF": "参考读数", "CAL": "已校准"}.get(data.get("reference"), "")
         parts = [STATUS_LABELS.get(status, status), reference,
                  f"电量 {battery}" + (" · 充电中" if state.get("charging") else ""), wifi]
@@ -625,7 +741,7 @@ class UserViewer:
     def update_controls(self):
         state = self.state or {}
         mode, page = state.get("mode"), state.get("page")
-        ready = self.action_ready()
+        ready = self.action_ready() and page != "charging"
         has_spectrum = bool(state.get("spectrum", {}).get("curve_y"))
         if state.get("spectrum", {}).get("status") in ("WAIT", "SAT", "Last frame"):
             has_spectrum = False
@@ -643,9 +759,16 @@ class UserViewer:
             self.close_settings: ready and page == "settings",
         }
         enabled.update({button: ready and mode == "flkr" for button in self.time_buttons.values()})
+        if self.modes.intersection(EXTRA_MODES):
+            if not self.extra_button.winfo_manager():
+                self.extra_button.pack(side="left", padx=(8, 0))
+            self.extra_button.configure(text=EXTRA_MODES.get(mode, "扩展测量"),
+                                        state="normal" if ready else "disabled")
+        else:
+            self.extra_button.pack_forget()
         for instrument, button in self.mode_buttons.items():
             button.configure(style="Selected.TButton" if mode == instrument else "Segment.TButton")
-            enabled[button] = ready and (mode != instrument or page == "settings")
+            enabled[button] = ready and instrument in self.modes and (mode != instrument or page == "settings")
         for button, active in enabled.items():
             button.configure(state="normal" if active else "disabled")
         self.iso_box.configure(state="readonly" if can_choose_iso else "disabled")
